@@ -10334,14 +10334,22 @@ impl ChatWidget<'_> {
             return;
         }
 
-        self.history_render.invalidate_history_id(id);
-
         if let Some(idx) = self.cell_index_for_history_id(id) {
-            if let Some(mut rebuilt) = self.build_cell_from_record(&record) {
-                Self::assign_history_id_inner(&mut rebuilt, id);
-                self.history_cells[idx] = rebuilt;
-            } else if let Some(cell_slot) = self.history_cells.get_mut(idx) {
-                if !Self::hydrate_cell_from_record_inner(cell_slot, &record, &self.config) {
+            // Prefer in-place hydration to avoid rebuilding heavyweight cells
+            // (notably Exec output) on every stream delta.
+            let mut hydrated = false;
+            if let Some(cell_slot) = self.history_cells.get_mut(idx) {
+                hydrated = Self::hydrate_cell_from_record_inner(cell_slot, &record, &self.config);
+                if hydrated {
+                    Self::assign_history_id_inner(cell_slot, id);
+                }
+            }
+
+            if !hydrated {
+                if let Some(mut rebuilt) = self.build_cell_from_record(&record) {
+                    Self::assign_history_id_inner(&mut rebuilt, id);
+                    self.history_cells[idx] = rebuilt;
+                } else if let Some(cell_slot) = self.history_cells.get_mut(idx) {
                     Self::assign_history_id_inner(cell_slot, id);
                 }
             }
@@ -10349,7 +10357,13 @@ impl ChatWidget<'_> {
             if idx < self.history_cell_ids.len() {
                 self.history_cell_ids[idx] = Some(id);
             }
-            self.invalidate_height_cache();
+
+            // Invalidate only the affected history entry instead of nuking all
+            // height/layout caches on high-frequency updates like exec output.
+            self.history_render.invalidate_history_id(id);
+            self.history_prefix_append_only.set(false);
+            self.history_virtualization_sync_pending.set(true);
+            self.update_render_request_seed(idx);
             self.request_redraw();
         } else {
             tracing::warn!(
@@ -29679,10 +29693,12 @@ use code_core::protocol::OrderMeta;
         Event,
         EventMsg,
         ExecCommandBeginEvent,
+        ExecCommandOutputDeltaEvent,
         McpServerFailure,
         McpServerFailurePhase,
         TaskCompleteEvent,
     };
+    use serde_bytes::ByteBuf;
     use code_core::protocol::AgentInfo as CoreAgentInfo;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::process::Command;
@@ -32724,6 +32740,84 @@ use code_core::protocol::OrderMeta;
         assert!(
             !harness.chat().bottom_pane.is_task_running(),
             "spinner should clear after the final answer even when TaskComplete never arrives"
+        );
+    }
+
+    #[test]
+    fn exec_stream_delta_preserves_running_cell_state() {
+        let mut harness = ChatWidgetHarness::new();
+        let chat = harness.chat();
+        reset_history(chat);
+
+        let call_id = "exec-stream-running".to_string();
+        chat.handle_code_event(Event {
+            id: "exec-stream-running".to_string(),
+            event_seq: 0,
+            msg: EventMsg::ExecCommandBegin(ExecCommandBeginEvent {
+                call_id: call_id.clone(),
+                command: vec!["bash".into(), "-lc".into(), "python - <<'PY'".into()],
+                cwd: std::env::temp_dir(),
+                parsed_cmd: Vec::new(),
+            }),
+            order: Some(OrderMeta {
+                request_ordinal: 1,
+                output_index: Some(0),
+                sequence_number: Some(0),
+            }),
+        });
+
+        let history_id = chat
+            .history_state
+            .history_id_for_exec_call(&call_id)
+            .expect("exec record should exist after begin");
+        let idx_before = chat
+            .cell_index_for_history_id(history_id)
+            .expect("exec cell should be indexed");
+        let start_before = chat.history_cells[idx_before]
+            .as_any()
+            .downcast_ref::<history_cell::ExecCell>()
+            .and_then(|cell| cell.start_time)
+            .expect("running exec should track start time");
+
+        std::thread::sleep(Duration::from_millis(3));
+
+        chat.handle_code_event(Event {
+            id: "exec-stream-running".to_string(),
+            event_seq: 1,
+            msg: EventMsg::ExecCommandOutputDelta(ExecCommandOutputDeltaEvent {
+                call_id: call_id.clone(),
+                stream: ExecOutputStream::Stdout,
+                chunk: ByteBuf::from(b"stream-sentinel\n".to_vec()),
+            }),
+            order: Some(OrderMeta {
+                request_ordinal: 1,
+                output_index: Some(0),
+                sequence_number: Some(1),
+            }),
+        });
+
+        let idx_after = chat
+            .cell_index_for_history_id(history_id)
+            .expect("exec cell should remain indexed");
+        let exec_after = chat.history_cells[idx_after]
+            .as_any()
+            .downcast_ref::<history_cell::ExecCell>()
+            .expect("exec cell should remain an ExecCell");
+        let start_after = exec_after
+            .start_time
+            .expect("running exec should preserve start time");
+
+        assert_eq!(
+            start_before, start_after,
+            "stream delta should hydrate the existing running exec cell instead of rebuilding it"
+        );
+        let preview = exec_after
+            .stream_preview
+            .as_ref()
+            .expect("stdout delta should populate stream preview");
+        assert!(
+            preview.stdout.contains("stream-sentinel"),
+            "stream preview should include latest stdout chunk"
         );
     }
 

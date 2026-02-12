@@ -67,6 +67,7 @@ pub(crate) struct ExecCell {
     parsed_meta: Option<ParsedExecMetadata>,
     has_bold_command: bool,
     wait_state: std::cell::RefCell<ExecWaitState>,
+    layout_cache: std::cell::RefCell<Option<CachedExecLayout>>,
 }
 
 const STREAMING_EXIT_CODE: i32 = i32::MIN;
@@ -102,6 +103,11 @@ struct ExecRenderLayout {
     pre_total: u16,
     out_block_total: u16,
     status_line: Option<Line<'static>>,
+}
+
+struct CachedExecLayout {
+    width: u16,
+    layout: ExecRenderLayout,
 }
 
 fn chunks_to_string(chunks: &[ExecStreamChunk]) -> String {
@@ -226,127 +232,128 @@ impl HistoryCell for ExecCell {
         matches!(self.record.status, ExecStatus::Running) && self.start_time.is_some()
     }
     fn desired_height(&self, width: u16) -> u16 {
-        let layout = self.layout_for_width(width);
-        let mut total = layout.pre_total.saturating_add(layout.out_block_total);
-        if layout.status_line.is_some() {
-            total = total.saturating_add(1);
-        }
-        total
+        self.with_layout_for_width(width, |layout| {
+            let mut total = layout.pre_total.saturating_add(layout.out_block_total);
+            if layout.status_line.is_some() {
+                total = total.saturating_add(1);
+            }
+            total
+        })
     }
     fn custom_render_with_skip(&self, area: Rect, buf: &mut Buffer, skip_rows: u16) {
-        let layout = self.layout_for_width(area.width);
+        self.with_layout_for_width(area.width, |layout| {
+            let pre_total = layout.pre_total;
+            let out_block_total = layout.out_block_total;
 
-        let pre_total = layout.pre_total;
-        let out_block_total = layout.out_block_total;
+            let pre_skip = skip_rows.min(pre_total);
+            let after_pre_skip = skip_rows.saturating_sub(pre_total);
+            let block_skip = after_pre_skip.min(out_block_total);
+            let after_block_skip = after_pre_skip.saturating_sub(block_skip);
 
-        let pre_skip = skip_rows.min(pre_total);
-        let after_pre_skip = skip_rows.saturating_sub(pre_total);
-        let block_skip = after_pre_skip.min(out_block_total);
-        let after_block_skip = after_pre_skip.saturating_sub(block_skip);
+            let pre_height = pre_total.saturating_sub(pre_skip).min(area.height);
+            let mut remaining_height = area.height.saturating_sub(pre_height);
 
-        let pre_height = pre_total.saturating_sub(pre_skip).min(area.height);
-        let mut remaining_height = area.height.saturating_sub(pre_height);
+            let block_height = out_block_total
+                .saturating_sub(block_skip)
+                .min(remaining_height);
+            remaining_height = remaining_height.saturating_sub(block_height);
 
-        let block_height = out_block_total
-            .saturating_sub(block_skip)
-            .min(remaining_height);
-        remaining_height = remaining_height.saturating_sub(block_height);
-
-        let status_line_to_render = if after_block_skip == 0 && remaining_height > 0 {
-            layout.status_line.clone()
-        } else {
-            None
-        };
-        let status_height = status_line_to_render.is_some().then_some(1).unwrap_or(0);
-
-        let mut cur_y = area.y;
-
-        if pre_height > 0 {
-            let pre_area = Rect {
-                x: area.x,
-                y: cur_y,
-                width: area.width,
-                height: pre_height,
+            let status_line_to_render = if after_block_skip == 0 && remaining_height > 0 {
+                layout.status_line.clone()
+            } else {
+                None
             };
-            let bg_style = Style::default()
-                .bg(crate::colors::background())
-                .fg(crate::colors::text());
-            fill_rect(buf, pre_area, Some(' '), bg_style);
-            for (idx, line) in layout
-                .pre_lines
-                .iter()
-                .skip(pre_skip as usize)
-                .take(pre_height as usize)
-                .enumerate()
-            {
-                let y = pre_area.y.saturating_add(idx as u16);
-                if y >= pre_area.y.saturating_add(pre_area.height) {
-                    break;
-                }
-                write_line(buf, pre_area.x, y, pre_area.width, line, bg_style);
-            }
-            cur_y = cur_y.saturating_add(pre_height);
-        }
+            let status_height = status_line_to_render.is_some().then_some(1).unwrap_or(0);
 
-        if block_height > 0 && area.width > 0 {
-            let out_area = Rect {
-                x: area.x,
-                y: cur_y,
-                width: area.width,
-                height: block_height,
-            };
-            let bg_style = Style::default()
-                .bg(crate::colors::background())
-                .fg(crate::colors::text_dim());
-            fill_rect(buf, out_area, Some(' '), bg_style);
-            let block = Block::default()
-                .borders(Borders::LEFT)
-                .border_style(
-                    Style::default()
-                        .fg(crate::colors::border_dim())
-                        .bg(crate::colors::background()),
-                )
-                .style(Style::default().bg(crate::colors::background()))
-                .padding(Padding {
-                    left: 1,
-                    right: 0,
-                    top: 0,
-                    bottom: 0,
-                });
-            let inner_rect = block.inner(out_area);
-            block.render(out_area, buf);
+            let mut cur_y = area.y;
 
-            if inner_rect.width > 0 {
-                for (idx, line) in layout
-                    .out_lines
-                    .iter()
-                    .skip(block_skip as usize)
-                    .take(block_height as usize)
-                    .enumerate()
-                {
-                    let y = inner_rect.y.saturating_add(idx as u16);
-                    if y >= inner_rect.y.saturating_add(inner_rect.height) {
-                        break;
-                    }
-                    write_line(buf, inner_rect.x, y, inner_rect.width, line, bg_style);
-                }
-            }
-            cur_y = cur_y.saturating_add(block_height);
-        }
-
-        if let Some(line) = status_line_to_render {
-            if status_height > 0 {
-                let status_area = Rect {
+            if pre_height > 0 {
+                let pre_area = Rect {
                     x: area.x,
                     y: cur_y,
                     width: area.width,
-                    height: status_height,
+                    height: pre_height,
                 };
-                let bg_style = Style::default().bg(crate::colors::background());
-                fill_rect(buf, status_area, Some(' '), bg_style);
-                write_line(buf, status_area.x, status_area.y, status_area.width, &line, bg_style);
+                let bg_style = Style::default()
+                    .bg(crate::colors::background())
+                    .fg(crate::colors::text());
+                fill_rect(buf, pre_area, Some(' '), bg_style);
+                for (idx, line) in layout
+                    .pre_lines
+                    .iter()
+                    .skip(pre_skip as usize)
+                    .take(pre_height as usize)
+                    .enumerate()
+                {
+                    let y = pre_area.y.saturating_add(idx as u16);
+                    if y >= pre_area.y.saturating_add(pre_area.height) {
+                        break;
+                    }
+                    write_line(buf, pre_area.x, y, pre_area.width, line, bg_style);
+                }
+                cur_y = cur_y.saturating_add(pre_height);
             }
-        }
+
+            if block_height > 0 && area.width > 0 {
+                let out_area = Rect {
+                    x: area.x,
+                    y: cur_y,
+                    width: area.width,
+                    height: block_height,
+                };
+                let bg_style = Style::default()
+                    .bg(crate::colors::background())
+                    .fg(crate::colors::text_dim());
+                fill_rect(buf, out_area, Some(' '), bg_style);
+                let block = Block::default()
+                    .borders(Borders::LEFT)
+                    .border_style(
+                        Style::default()
+                            .fg(crate::colors::border_dim())
+                            .bg(crate::colors::background()),
+                    )
+                    .style(Style::default().bg(crate::colors::background()))
+                    .padding(Padding {
+                        left: 1,
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
+                    });
+                let inner_rect = block.inner(out_area);
+                block.render(out_area, buf);
+
+                if inner_rect.width > 0 {
+                    for (idx, line) in layout
+                        .out_lines
+                        .iter()
+                        .skip(block_skip as usize)
+                        .take(block_height as usize)
+                        .enumerate()
+                    {
+                        let y = inner_rect.y.saturating_add(idx as u16);
+                        if y >= inner_rect.y.saturating_add(inner_rect.height) {
+                            break;
+                        }
+                        write_line(buf, inner_rect.x, y, inner_rect.width, line, bg_style);
+                    }
+                }
+                cur_y = cur_y.saturating_add(block_height);
+            }
+
+            if let Some(line) = status_line_to_render {
+                if status_height > 0 {
+                    let status_area = Rect {
+                        x: area.x,
+                        y: cur_y,
+                        width: area.width,
+                        height: status_height,
+                    };
+                    let bg_style = Style::default().bg(crate::colors::background());
+                    fill_rect(buf, status_area, Some(' '), bg_style);
+                    write_line(buf, status_area.x, status_area.y, status_area.width, &line, bg_style);
+                }
+            }
+        });
     }
 }
 
@@ -401,7 +408,33 @@ impl ExecCell {
             parsed_meta,
             has_bold_command,
             wait_state: std::cell::RefCell::new(wait_state),
+            layout_cache: std::cell::RefCell::new(None),
         }
+    }
+
+    fn invalidate_layout_cache(&self) {
+        self.layout_cache.borrow_mut().take();
+    }
+
+    fn with_layout_for_width<R>(&self, width: u16, f: impl FnOnce(&ExecRenderLayout) -> R) -> R {
+        let needs_rebuild = {
+            let cache = self.layout_cache.borrow();
+            cache
+                .as_ref()
+                .map(|entry| entry.width != width)
+                .unwrap_or(true)
+        };
+
+        if needs_rebuild {
+            let layout = self.build_layout_for_width(width);
+            *self.layout_cache.borrow_mut() = Some(CachedExecLayout { width, layout });
+        }
+
+        let cache = self.layout_cache.borrow();
+        let entry = cache
+            .as_ref()
+            .expect("exec layout cache should be initialized");
+        f(&entry.layout)
     }
 
     pub(crate) fn parsed_action(&self) -> ExecAction {
@@ -424,6 +457,7 @@ impl ExecCell {
         }
         if changed {
             self.record.wait_active = waiting;
+            self.invalidate_layout_cache();
         }
     }
 
@@ -438,6 +472,7 @@ impl ExecCell {
         }
         if changed {
             self.record.wait_total = total;
+            self.invalidate_layout_cache();
         }
     }
 
@@ -446,6 +481,7 @@ impl ExecCell {
         if state.run_duration != duration {
             state.run_duration = duration;
             drop(state);
+            self.invalidate_layout_cache();
         }
     }
 
@@ -491,6 +527,7 @@ impl ExecCell {
                 }
             })
             .collect();
+        self.invalidate_layout_cache();
     }
 
     fn wait_note_lines(&self, state: &ExecWaitState) -> Vec<Line<'static>> {
@@ -566,8 +603,9 @@ impl ExecCell {
         } else {
             Some(ParsedExecMetadata::from_commands(&self.parsed))
         };
+        self.invalidate_layout_cache();
     }
-    fn layout_for_width(&self, width: u16) -> ExecRenderLayout {
+    fn build_layout_for_width(&self, width: u16) -> ExecRenderLayout {
         let (pre_raw, out_raw, status_line) = self.exec_render_parts();
         let pre_trimmed = trim_empty_lines(pre_raw);
         let out_trimmed = trim_empty_lines(out_raw);
@@ -669,6 +707,17 @@ impl ExecCell {
         self.command = record.command.clone();
         self.parsed = record.parsed.clone();
         self.has_bold_command = command_has_bold_token(&self.command);
+        self.parsed_meta = if self.parsed.is_empty() {
+            None
+        } else {
+            Some(ParsedExecMetadata::from_commands(&self.parsed))
+        };
+        self.output = record_output(record);
+        self.start_time = if matches!(record.status, ExecStatus::Running) {
+            self.start_time.or(Some(Instant::now()))
+        } else {
+            None
+        };
 
         let run_duration = record
             .completed_at
@@ -696,6 +745,8 @@ impl ExecCell {
         } else {
             self.stream_preview = None;
         }
+
+        self.invalidate_layout_cache();
 
     }
 
