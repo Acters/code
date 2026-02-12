@@ -18,10 +18,10 @@ use crate::slash_command::{built_in_slash_commands, SlashCommand};
 use code_protocol::custom_prompts::CustomPrompt;
 use code_protocol::custom_prompts::PROMPTS_CMD_PREFIX;
 
+use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
 use crate::auto_drive_style::{BorderGradient, ComposerStyle};
 use crate::chatwidget::AutoReviewIndicatorStatus;
-use crate::thread_spawner;
 use crate::bottom_pane::textarea::TextArea;
 use crate::bottom_pane::textarea::TextAreaState;
 use crate::clipboard_paste::normalize_pasted_path;
@@ -29,10 +29,6 @@ use crate::clipboard_paste::paste_image_to_temp_png;
 use crate::clipboard_paste::try_decode_base64_image_to_temp_png;
 use code_file_search::FileMatch;
 use std::cell::RefCell;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
-use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -44,6 +40,50 @@ const LARGE_PASTE_CHAR_THRESHOLD: usize = 1000;
 struct PostPasteSpaceGuard {
     expires_at: Instant,
     cursor_pos: usize,
+}
+
+struct SpinnerCadenceState {
+    ewma_render_ms: f64,
+    next_phase_due: Option<Instant>,
+}
+
+impl SpinnerCadenceState {
+    fn new() -> Self {
+        Self {
+            ewma_render_ms: 0.0,
+            next_phase_due: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ewma_render_ms = 0.0;
+        self.next_phase_due = None;
+    }
+
+    fn note_render_cost(&mut self, render_ms: f64) {
+        const ALPHA: f64 = 0.2;
+        self.ewma_render_ms = if self.ewma_render_ms <= 0.0 {
+            render_ms
+        } else {
+            (self.ewma_render_ms * (1.0 - ALPHA)) + (render_ms * ALPHA)
+        };
+    }
+
+    fn schedule_delay(&mut self, now: Instant, period: Duration) -> Duration {
+        let mut phase = self.next_phase_due.unwrap_or_else(|| now + period);
+        while phase <= now {
+            phase += period;
+        }
+        self.next_phase_due = Some(phase);
+
+        let period_ms = period.as_millis() as f64;
+        let lead_ms = (self.ewma_render_ms + 4.0).clamp(0.0, (period_ms - 1.0).max(0.0));
+        let lead = Duration::from_millis(lead_ms.round() as u64);
+        let target = phase.checked_sub(lead).unwrap_or(now);
+        target
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1))
+    }
 }
 
 fn parse_slash_name(line: &str) -> Option<(&str, &str)> {
@@ -152,8 +192,7 @@ pub(crate) struct ChatComposer {
     is_task_running: bool,
     // Current status message to display when task is running
     status_message: String,
-    // Animation thread for spinning icon when task is running
-    animation_running: Option<Arc<AtomicBool>>,
+    spinner_cadence: RefCell<SpinnerCadenceState>,
     using_chatgpt_auth: bool,
     custom_prompts: Vec<CustomPrompt>,
     // Ephemeral footer notice and its expiry
@@ -227,7 +266,7 @@ impl ChatComposer {
             // no double‑Esc handling here; App manages Esc policy
             is_task_running: false,
             status_message: String::from("coding"),
-            animation_running: None,
+            spinner_cadence: RefCell::new(SpinnerCadenceState::new()),
             using_chatgpt_auth,
             custom_prompts: Vec::new(),
             footer_notice: None,
@@ -292,74 +331,12 @@ impl ChatComposer {
     }
 
     pub fn set_task_running(&mut self, running: bool) {
-        self.is_task_running = running;
-
-        if running {
-            // Start animation thread if not already running
-            if self.animation_running.is_none() {
-                let animation_flag = Arc::new(AtomicBool::new(true));
-                let animation_flag_clone = Arc::clone(&animation_flag);
-                let app_event_tx_clone = self.app_event_tx.clone();
-
-                // Drive redraws at the spinner's native cadence with a
-                // phase‑aligned, monotonic scheduler to minimize drift and
-                // reduce perceived frame skipping under load. We purposely
-                // avoid very small intervals to keep CPU impact low.
-                let fallback_tx = self.app_event_tx.clone();
-                if thread_spawner::spawn_lightweight("composer-anim", move || {
-                    use std::time::Instant;
-                    // Default to ~120ms if spinner state is not yet initialized
-                    let default_ms: u64 = 120;
-                    // Clamp to a sane floor so we never busy loop if a custom spinner
-                    // has an extremely small interval configured.
-                    let min_ms: u64 = 60; // ~16 FPS upper bound for this thread
-
-                    // Determine the target period. If the user changes the spinner
-                    // while running, we'll still get correct visual output because
-                    // frames are time‑based at render; this cadence simply requests
-                    // redraws.
-                    let period_ms = crate::spinner::current_spinner()
-                        .interval_ms
-                        .max(min_ms)
-                        .max(1);
-                    let period = Duration::from_millis(period_ms); // fallback uses default below if needed
-
-                    let mut next = Instant::now()
-                        .checked_add(if period_ms == 0 { Duration::from_millis(default_ms) } else { period })
-                        .unwrap_or_else(Instant::now);
-
-                    while animation_flag_clone.load(Ordering::Relaxed) {
-                        let now = Instant::now();
-                        if now < next {
-                            let sleep_dur = next - now;
-                            thread::sleep(sleep_dur);
-                        } else {
-                            // If we're late (system busy), request a redraw immediately.
-                            app_event_tx_clone.send(crate::app_event::AppEvent::RequestRedraw);
-                            // Step the schedule forward by whole periods to avoid
-                            // bursty catch‑up redraws.
-                            let mut target = next;
-                            while target <= now {
-                                if let Some(t) = target.checked_add(period) { target = t; } else { break; }
-                            }
-                            next = target;
-                        }
-                    }
-                })
-                .is_none()
-                {
-                    animation_flag.store(false, Ordering::Relaxed);
-                    fallback_tx.send(crate::app_event::AppEvent::RequestRedraw);
-                } else {
-                    self.animation_running = Some(animation_flag);
-                }
-            }
-        } else {
-            // Stop animation thread
-            if let Some(animation_flag) = self.animation_running.take() {
-                animation_flag.store(false, Ordering::Relaxed);
-            }
+        if running == self.is_task_running {
+            return;
         }
+
+        self.is_task_running = running;
+        self.spinner_cadence.borrow_mut().reset();
     }
 
     pub fn update_status_message(&mut self, message: String) {
@@ -2774,6 +2751,20 @@ impl ChatComposer {
 
 impl WidgetRef for ChatComposer {
     fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        let render_started = Instant::now();
+        let spinner_period = Duration::from_millis(crate::spinner::current_spinner().interval_ms.max(60));
+
+        if self.is_task_running {
+            // Predict render time and schedule the next frame slightly ahead of
+            // the spinner phase boundary so the visual update lands closer to the
+            // desired cadence under load.
+            let delay = self
+                .spinner_cadence
+                .borrow_mut()
+                .schedule_delay(render_started, spinner_period);
+            self.app_event_tx.send(AppEvent::ScheduleFrameIn(delay));
+        }
+
         if self.render_mode == ComposerRenderMode::FooterOnly {
             let footer_height = self.footer_height();
             if footer_height == 0 {
@@ -2937,6 +2928,22 @@ impl WidgetRef for ChatComposer {
                 cell.set_fg(cursor_fg);
             }
         }
+
+        if self.is_task_running {
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+            self.spinner_cadence.borrow_mut().note_render_cost(render_ms);
+
+            // If the render itself overran a phase boundary, roll the marker
+            // forward so the next pre-emptive schedule stays aligned.
+            let mut cadence = self.spinner_cadence.borrow_mut();
+            if let Some(mut phase) = cadence.next_phase_due {
+                let now = Instant::now();
+                while phase <= now {
+                    phase += spinner_period;
+                }
+                cadence.next_phase_due = Some(phase);
+            }
+        }
     }
 }
 
@@ -3046,5 +3053,85 @@ mod tests {
         let esc_idx = line.find("Esc stop").unwrap_or(line.len());
 
         assert!(auto_idx < esc_idx, "Auto Review status should be left-most");
+    }
+
+    #[test]
+    fn running_composer_render_schedules_follow_up_frame() {
+        let (tx, rx) = std::sync::mpsc::channel::<AppEvent>();
+        let app_tx = AppEventSender::new(tx);
+        let mut composer = ChatComposer::new(true, app_tx, true, false);
+        composer.is_task_running = true;
+
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 72,
+            height: 3,
+        };
+        let mut buf = Buffer::empty(area);
+        composer.render_ref(area, &mut buf);
+
+        let scheduled = rx
+            .try_iter()
+            .any(|event| matches!(event, AppEvent::ScheduleFrameIn(_)));
+
+        assert!(
+            scheduled,
+            "running composer should schedule a follow-up frame so spinner animation cannot stall"
+        );
+    }
+
+    #[test]
+    fn running_composer_preemptively_schedules_before_full_period() {
+        let (tx, rx) = std::sync::mpsc::channel::<AppEvent>();
+        let app_tx = AppEventSender::new(tx);
+        let mut composer = ChatComposer::new(true, app_tx, true, false);
+        composer.is_task_running = true;
+
+        {
+            let mut cadence = composer.spinner_cadence.borrow_mut();
+            cadence.ewma_render_ms = 32.0;
+            cadence.next_phase_due = Some(std::time::Instant::now() + Duration::from_millis(60));
+        }
+
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 72,
+            height: 3,
+        };
+        let mut buf = Buffer::empty(area);
+        composer.render_ref(area, &mut buf);
+
+        let scheduled = rx.try_iter().find_map(|event| match event {
+            AppEvent::ScheduleFrameIn(delay) => Some(delay),
+            _ => None,
+        });
+
+        let delay = scheduled.expect("expected follow-up frame schedule event");
+        assert!(
+            delay < Duration::from_millis(60),
+            "pre-emptive scheduling should request the next frame before a full period: {delay:?}"
+        );
+    }
+
+    #[test]
+    fn set_task_running_transition_resets_spinner_cadence_state() {
+        let (tx, _rx) = std::sync::mpsc::channel::<AppEvent>();
+        let app_tx = AppEventSender::new(tx);
+        let mut composer = ChatComposer::new(true, app_tx, true, false);
+
+        composer.set_task_running(true);
+        {
+            let mut cadence = composer.spinner_cadence.borrow_mut();
+            cadence.ewma_render_ms = 48.0;
+            cadence.next_phase_due = Some(std::time::Instant::now() + Duration::from_millis(60));
+        }
+
+        composer.set_task_running(false);
+
+        let cadence = composer.spinner_cadence.borrow();
+        assert_eq!(cadence.ewma_render_ms, 0.0);
+        assert!(cadence.next_phase_due.is_none());
     }
 }
